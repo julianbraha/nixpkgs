@@ -33,6 +33,44 @@ let
   ];
 
   failures = lib.runTests {
+    testConfigFragment = {
+      expr =
+        (pkgs.linux_latest.override {
+          enableCommonConfig = false;
+          structuredExtraConfig = with lib.kernel; {
+            BUILTIN = yes;
+            DISABLED = no;
+            DRIVER = option module;
+            OVERRIDE = yes;
+            EMPTY = freeform "";
+            HEX = freeform "0x1a";
+            NUMBER = freeform "-1";
+            OMITTED = unset;
+            STRING = freeform ''a "quoted" path\name #1'';
+          };
+          extraConfig = "OVERRIDE n";
+          kernelPatches = [
+            {
+              name = "test";
+              patch = null;
+              structuredExtraConfig.COUNT = lib.kernel.freeform "32";
+              extraConfig = "OVERRIDE? m # last override wins";
+            }
+          ];
+        }).configfile.moduleStructuredConfig.configFragment;
+      expected = ''
+        CONFIG_BUILTIN=y
+        CONFIG_COUNT=32
+        # CONFIG_DISABLED is not set
+        CONFIG_DRIVER=m
+        CONFIG_EMPTY=""
+        CONFIG_HEX=0x1a
+        CONFIG_NUMBER=-1
+        CONFIG_OVERRIDE=m
+        CONFIG_STRING="a \"quoted\" path\\name #1"
+      '';
+    };
+
     testEasy = {
       expr = (getConfig { NIXOS_FAKE_USB_DEBUG = lib.kernel.yes; }).NIXOS_FAKE_USB_DEBUG;
       expected = {

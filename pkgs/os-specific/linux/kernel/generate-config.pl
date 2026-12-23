@@ -2,10 +2,9 @@
 # configuration file.  For each question (i.e. kernel configuration
 # option), unless an override is provided, it answers "m" if possible,
 # and otherwise uses the default answer (as determined by the default
-# config for the architecture).  Overrides are read from the file
-# $KERNEL_CONFIG, which on each line contains an option name and an
-# answer, e.g. "EXT2_FS_POSIX_ACL y".  A name without an answer means
-# an empty string.  The script warns about ignored options in
+# config for the architecture).  $KERNEL_CONFIG contains the explicit
+# overrides, either as a Kconfig fragment or in the legacy answer format.
+# The script warns about ignored options in
 # $KERNEL_CONFIG, and barfs if `make config' selects another answer
 # for an option than the one provided in $KERNEL_CONFIG.
 
@@ -22,12 +21,32 @@ my $buildRoot = $ENV{'BUILD_ROOT'};
 my $makeFlags = $ENV{'MAKE_FLAGS'};
 $SIG{PIPE} = 'IGNORE';
 
+# Decode both the input fragment and the final .config the same way.
+sub parseConfigLine {
+    my ($line) = @_;
+    return ($1, "n") if $line =~ /^# CONFIG_([A-Za-z0-9_]+) is not set$/;
+    return unless $line =~ /^CONFIG_([A-Za-z0-9_]+)=(.*)$/;
+    my ($name, $value) = ($1, $2);
+    if ($value =~ /^"(.*)"$/) {
+        ($value = $1) =~ s/\\([\\"])/$1/g;
+    }
+    return ($name, $value);
+}
+
 # Read the answers.
 my %answers;
 my %requiredAnswers;
+my %optional = map { $_ => 1 } split ' ', $ENV{OPTIONAL_CONFIG} // "";
 open ANSWERS, "<$ENV{KERNEL_CONFIG}" or die "Could not open answer file";
 while (<ANSWERS>) {
     chomp;
+    if (exists $ENV{OPTIONAL_CONFIG}) {
+        my ($name, $value) = parseConfigLine($_);
+        die "invalid config line: $_" unless defined $name;
+        $answers{$name} = $value;
+        $requiredAnswers{$name} = !$optional{$name};
+        next;
+    }
     s/#.*//;
     if (/^\s*([A-Za-z0-9_]+)(\?)?(?:\s+(.*\S))?\s*$/) {
         if (defined $3) {
@@ -159,14 +178,8 @@ my %config;
             $_ = "CONFIG_$1=\"\"\n";
         }
         chomp(my $line = $_);
-        if ($line =~ /^CONFIG_([A-Za-z0-9_]+)="(.*)"$/) {
-            # String options have double quotes, e.g. 'CONFIG_NLS_DEFAULT="utf8"' and allow escaping.
-            ($config{$1} = $2) =~ s/\\([\\"])/$1/g;
-        } elsif ($line =~ /^CONFIG_([A-Za-z0-9_]+)=(.*)$/) {
-            $config{$1} = $2;
-        } elsif ($line =~ /^# CONFIG_([A-Za-z0-9_]+) is not set$/) {
-            $config{$1} = "n";
-        }
+        my ($name, $value) = parseConfigLine($line);
+        $config{$name} = $value if defined $name;
         print;
     }
 }
@@ -177,6 +190,6 @@ foreach my $name (sort (keys %answers)) {
         ? sub { warn "error: " . $_[0]; $ret = -1; } : sub { warn "warning: " . $_[0]; };
     &$f("unused option: $name\n") unless defined $config{$name};
     &$f("option not set correctly: $name (wanted '$answers{$name}', got '$config{$name}')\n")
-        if $config{$name} && $config{$name} ne $answers{$name};
+        if defined $config{$name} && $config{$name} ne $answers{$name};
 }
 exit $ret;

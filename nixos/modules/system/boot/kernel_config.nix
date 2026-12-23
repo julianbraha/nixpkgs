@@ -50,6 +50,27 @@ let
     };
   };
 
+  # Kconfig quotes strings, including empty strings, and escapes quotes and backslashes.
+  formatFreeform =
+    value:
+    if match "(-?[0-9]+|0[xX][0-9a-fA-F]+)" value != null then
+      value
+    else if hasInfix "\n" value then
+      throw "Kernel configuration strings cannot contain newlines"
+    else
+      ''"${escape [ "\\" "\"" ] value}"'';
+
+  configLine =
+    name: item:
+    if match "[a-zA-Z0-9_]+" name == null then
+      throw "Invalid kernel configuration symbol: ${name}"
+    else if item.freeform != null then
+      "CONFIG_${name}=${formatFreeform item.freeform}\n"
+    else if item.tristate == "n" then
+      "# CONFIG_${name} is not set\n"
+    else
+      optionalString (item.tristate != null) "CONFIG_${name}=${item.tristate}\n";
+
   mkValue =
     with lib;
     val:
@@ -113,6 +134,12 @@ in
 
   options = {
 
+    configFragment = mkOption {
+      readOnly = true;
+      type = types.lines;
+      description = "Requested kernel settings in Kconfig fragment syntax.";
+    };
+
     intermediateNixConfig = mkOption {
       readOnly = true;
       type = types.lines;
@@ -143,6 +170,7 @@ in
   };
 
   config = {
+    configFragment = concatStrings (mapAttrsToList configLine config.settings);
     intermediateNixConfig = generateNixKConf config.settings;
   };
 }

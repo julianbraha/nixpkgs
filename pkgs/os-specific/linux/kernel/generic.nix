@@ -43,6 +43,9 @@ lib.makeOverridable (
       else
         "defconfig",
 
+    # Merge the architecture defconfig and Nix settings as Kconfig fragments.
+    useConfigFragments ? lib.versionAtLeast version "7.4",
+
     # Legacy overrides to the intermediate kernel config, as string
     extraConfig ? "",
 
@@ -122,11 +125,6 @@ lib.makeOverridable (
       features = kernelFeatures; # Ensure we know of all extra patches, etc.
     };
 
-    intermediateNixConfig =
-      configfile.moduleStructuredConfig.intermediateNixConfig
-      # extra config in legacy string format
-      + extraConfig;
-
     structuredConfigFromPatches = map (
       {
         structuredExtraConfig ? { },
@@ -144,19 +142,35 @@ lib.makeOverridable (
         }
     ) kernelPatches;
 
-    # appends kernel patches extraConfig
-    kernelConfigFun =
-      baseConfigStr:
+    # Legacy overrides were appended to the answer file, with the last line winning.
+    legacyConfig = lib.concatStringsSep "\n" (
+      [ extraConfig ] ++ map (patch: patch.extraConfig or "") kernelPatches
+    );
+
+    parseLegacyLine =
+      line:
       let
-        configFromPatches = map (
-          {
-            extraConfig ? "",
-            ...
-          }:
-          extraConfig
-        ) kernelPatches;
+        entry = lib.trim (lib.head (lib.splitString "#" line));
+        fields = lib.match "([a-zA-Z0-9_]+)([?])?([[:space:]]+(.*))?" entry;
+        value = builtins.elemAt fields 3;
+        setting =
+          if value == null then
+            lib.kernel.freeform ""
+          else if lib.match "[ymn]" value != null then
+            { tristate = value; }
+          else
+            lib.kernel.freeform value;
       in
-      lib.concatStringsSep "\n" ([ baseConfigStr ] ++ configFromPatches);
+      if entry == "" then
+        [ ]
+      else if fields == null then
+        throw "Invalid kernel extraConfig line: ${line}"
+      else
+        [
+          (lib.nameValuePair (builtins.head fields) (
+            lib.mkOverride 0 (setting // { optional = builtins.elemAt fields 1 != null; })
+          ))
+        ];
 
     withRust = ((configfile.moduleStructuredConfig.settings.RUST or { }).tristate or null) == "y";
 
@@ -170,6 +184,7 @@ lib.makeOverridable (
       pname = "linux-config";
       inherit version;
 
+      outputs = [ "out" ] ++ lib.optional useConfigFragments "mergedConfig";
       generateConfig = ./generate-config.pl;
 
       inherit (kernel) depsBuildBuild nativeBuildInputs;
@@ -198,23 +213,54 @@ lib.makeOverridable (
 
       buildPhase =
         let
-          # e.g. "defconfig"
-          kernelBaseConfig = defconfig;
-          kernelIntermediateConfig = writeText "kernel-intermediate-config" (
-            kernelConfigFun intermediateNixConfig
-          );
+          kernelBaseConfig =
+            if useConfigFragments then
+              "nixpkgs_baseconfig NIXPKGS_DEFCONFIG=${lib.escapeShellArg defconfig}"
+            else
+              defconfig;
+          kernelIntermediateConfig =
+            if useConfigFragments then
+              configfile.configFragment
+            else
+              writeText "kernel-intermediate-config" (
+                configfile.moduleStructuredConfig.intermediateNixConfig + legacyConfig
+              );
+          optionalSettings = lib.filterAttrs (_: item: item.optional) configfile.structuredConfig;
         in
+        lib.optionalString useConfigFragments ''
+          # Let Kbuild locate the unexpanded defconfig. Some architectures
+          # generate it with a make target instead of shipping a file.
+          cat >> scripts/kconfig/Makefile <<'EOF'
+          nixpkgs-defconfig := $(if $(filter defconfig,$(NIXPKGS_DEFCONFIG)),$(KBUILD_DEFCONFIG),$(NIXPKGS_DEFCONFIG))
+          nixpkgs-base := $(srctree)/arch/$(SRCARCH)/configs/$(nixpkgs-defconfig)
+          ifneq ($(wildcard $(nixpkgs-base)),)
+          nixpkgs_baseconfig: ; cp $(nixpkgs-base) $(KCONFIG_CONFIG)
+          else
+          nixpkgs_baseconfig: ; $(MAKE) -f $(srctree)/Makefile $(NIXPKGS_DEFCONFIG)
+          endif
+          EOF
         ''
+        + ''
           export buildRoot="''${buildRoot:-build}"
 
           # Get a basic config file for later refinement with $generateConfig.
           make "''${makeFlags[@]}" \
               -C . O="$buildRoot" ${kernelBaseConfig} \
-              ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix} \
+              ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix}
 
+          ln -s "${kernelIntermediateConfig}" "$buildRoot/kernel-config"
+        ''
+        + lib.optionalString useConfigFragments ''
+          # Seed make config with the merge. Only the Nix fragment contains
+          # explicit answers for generate-config.pl to enforce.
+          test -f "$buildRoot/.config"
+          scripts/kconfig/merge_config.sh -m -Q -O "$buildRoot" "$buildRoot/.config" "$buildRoot/kernel-config"
+          cp "$buildRoot/.config" "$mergedConfig"
+          export OPTIONAL_CONFIG=${lib.escapeShellArg (lib.concatStringsSep " " (lib.attrNames optionalSettings))}
+        ''
+        + ''
           # Create the config file.
           echo "generating kernel configuration..."
-          ln -s "${kernelIntermediateConfig}" "$buildRoot/kernel-config"
           DEBUG=1 ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix} \
             KERNEL_CONFIG="$buildRoot/kernel-config" AUTO_MODULES=$autoModules \
             PREFER_BUILTIN=$preferBuiltin BUILD_ROOT="$buildRoot" SRC=. MAKE_FLAGS="''${makeFlags[*]@Q}" \
@@ -269,10 +315,17 @@ lib.makeOverridable (
                 _file = "structuredExtraConfig";
               }
             ]
-            ++ structuredConfigFromPatches;
+            ++ structuredConfigFromPatches
+            ++ lib.optional useConfigFragments {
+              settings = builtins.listToAttrs (
+                lib.concatMap parseLegacyLine (lib.reverseList (lib.splitString "\n" legacyConfig))
+              );
+              _file = "extraConfig";
+            };
           }).config;
 
         structuredConfig = moduleStructuredConfig.settings;
+        configFragment = writeText "linux-${version}.config" moduleStructuredConfig.configFragment;
       };
     }; # end of configfile derivation
 
