@@ -185,7 +185,7 @@ lib.makeOverridable (
       inherit version;
 
       outputs = [ "out" ] ++ lib.optional useConfigFragments "mergedConfig";
-      generateConfig = ./generate-config.pl;
+      generateConfig = if useConfigFragments then ./generate-config.sh else ./generate-config.pl;
 
       inherit (kernel) depsBuildBuild nativeBuildInputs;
 
@@ -203,69 +203,58 @@ lib.makeOverridable (
           ;
       };
 
-      postPatch = kernel.postPatch + ''
-        # Patch kconfig to print "###" after every question so that
-        # generate-config.pl from the generic builder can answer them.
-        sed -e '/fflush(stdout);/i\printf("###");' -i scripts/kconfig/conf.c
-      '';
+      postPatch =
+        kernel.postPatch
+        + (
+          if useConfigFragments then
+            ''
+              cat ${./fragment-config.mk} >> scripts/kconfig/Makefile
+              cp ${./module-defaults.c} scripts/kconfig/module-defaults.c
+            ''
+          else
+            ''
+              # Patch kconfig to print "###" after every question so that
+              # generate-config.pl from the generic builder can answer them.
+              sed -e '/fflush(stdout);/i\printf("###");' -i scripts/kconfig/conf.c
+            ''
+        );
 
       inherit (kernel) src patches;
 
       buildPhase =
         let
-          kernelBaseConfig =
-            if useConfigFragments then
-              "nixpkgs_baseconfig NIXPKGS_DEFCONFIG=${lib.escapeShellArg defconfig}"
-            else
-              defconfig;
-          kernelIntermediateConfig =
-            if useConfigFragments then
-              configfile.configFragment
-            else
-              writeText "kernel-intermediate-config" (
-                configfile.moduleStructuredConfig.intermediateNixConfig + legacyConfig
-              );
+          kernelIntermediateConfig = writeText "kernel-intermediate-config" (
+            configfile.moduleStructuredConfig.intermediateNixConfig + legacyConfig
+          );
           optionalSettings = lib.filterAttrs (_: item: item.optional) configfile.structuredConfig;
         in
-        lib.optionalString useConfigFragments ''
-          # Let Kbuild locate the unexpanded defconfig. Some architectures
-          # generate it with a make target instead of shipping a file.
-          cat >> scripts/kconfig/Makefile <<'EOF'
-          nixpkgs-defconfig := $(if $(filter defconfig,$(NIXPKGS_DEFCONFIG)),$(KBUILD_DEFCONFIG),$(NIXPKGS_DEFCONFIG))
-          nixpkgs-base := $(srctree)/arch/$(SRCARCH)/configs/$(nixpkgs-defconfig)
-          ifneq ($(wildcard $(nixpkgs-base)),)
-          nixpkgs_baseconfig: ; cp $(nixpkgs-base) $(KCONFIG_CONFIG)
+        (
+          if useConfigFragments then
+            ''
+              export buildRoot="''${buildRoot:-build}"
+              configFragment=${configfile.configFragment}
+              optionalSymbols=${lib.escapeShellArg (lib.concatStringsSep " " (lib.attrNames optionalSettings))}
+              defconfig=${lib.escapeShellArg defconfig}
+              source "$generateConfig"
+            ''
           else
-          nixpkgs_baseconfig: ; $(MAKE) -f $(srctree)/Makefile $(NIXPKGS_DEFCONFIG)
-          endif
-          EOF
-        ''
-        + ''
-          export buildRoot="''${buildRoot:-build}"
+            ''
+              export buildRoot="''${buildRoot:-build}"
 
-          # Get a basic config file for later refinement with $generateConfig.
-          make "''${makeFlags[@]}" \
-              -C . O="$buildRoot" ${kernelBaseConfig} \
-              ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix}
+              # Get a basic config file for later refinement with $generateConfig.
+              make "''${makeFlags[@]}" \
+                  -C . O="$buildRoot" ${defconfig} \
+                  ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix} \
 
-          ln -s "${kernelIntermediateConfig}" "$buildRoot/kernel-config"
-        ''
-        + lib.optionalString useConfigFragments ''
-          # Seed make config with the merge. Only the Nix fragment contains
-          # explicit answers for generate-config.pl to enforce.
-          test -f "$buildRoot/.config"
-          scripts/kconfig/merge_config.sh -m -Q -O "$buildRoot" "$buildRoot/.config" "$buildRoot/kernel-config"
-          cp "$buildRoot/.config" "$mergedConfig"
-          export OPTIONAL_CONFIG=${lib.escapeShellArg (lib.concatStringsSep " " (lib.attrNames optionalSettings))}
-        ''
-        + ''
-          # Create the config file.
-          echo "generating kernel configuration..."
-          DEBUG=1 ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix} \
-            KERNEL_CONFIG="$buildRoot/kernel-config" AUTO_MODULES=$autoModules \
-            PREFER_BUILTIN=$preferBuiltin BUILD_ROOT="$buildRoot" SRC=. MAKE_FLAGS="''${makeFlags[*]@Q}" \
-            perl -w $generateConfig
-        ''
+              # Create the config file.
+              echo "generating kernel configuration..."
+              ln -s "${kernelIntermediateConfig}" "$buildRoot/kernel-config"
+              DEBUG=1 ARCH=$kernelArch CROSS_COMPILE=${stdenv.cc.targetPrefix} \
+                KERNEL_CONFIG="$buildRoot/kernel-config" AUTO_MODULES=$autoModules \
+                PREFER_BUILTIN=$preferBuiltin BUILD_ROOT="$buildRoot" SRC=. MAKE_FLAGS="''${makeFlags[*]@Q}" \
+                perl -w $generateConfig
+            ''
+        )
         + lib.optionalString stdenv.cc.isClang ''
           if ! grep -Fq CONFIG_CC_IS_CLANG=y $buildRoot/.config; then
             echo "Kernel config didn't recognize the clang compiler?"
